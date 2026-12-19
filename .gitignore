@@ -4,3 +4,7 @@ registry.json
 registry.json.tmp
 .panel.lock
 logs/
+
+MCP/
+config.json
+data/
