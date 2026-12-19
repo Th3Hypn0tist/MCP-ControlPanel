@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+registry.json
+registry.json.tmp
+.panel.lock
+logs/
