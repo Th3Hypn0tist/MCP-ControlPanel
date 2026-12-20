@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""MCP Control Panel 1.0.0: local, dependency-free MCP process supervisor."""
+"""MCP Control Panel 1.2.0: local, dependency-free MCP process supervisor."""
 from __future__ import annotations
 
 import argparse
 import re
-import shutil
 import json
 import fcntl
 import os
@@ -36,17 +35,9 @@ def logs_dir() -> Path:
 def load_registry() -> dict:
     path = registry_path()
     if not path.exists():
-        return {'version': REGISTRY_VERSION, 'services': [], 'sources': {}}
+        return {'version': REGISTRY_VERSION, 'instances': [], 'sources': {}}
     data = json.loads(path.read_text(encoding='utf-8'))
-    if isinstance(data,dict) and data.get('version') == 1:
-        data['sources']={}
-        for service in data['services']:
-            key=service.get('id') or service['file']
-            data['sources'][key]={k:service[k] for k in ('id','name','file','repository','checkout','revision','version') if k in service}
-            service['source']=key
-        data['version']=2
-        save_registry(data)
-    if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('services'), list):
+    if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('instances'), list):
         raise ValueError('Unsupported or invalid registry.json')
     return data
 
@@ -111,25 +102,25 @@ def status(service: dict) -> str:
 
 
 def suggest_port(registry: dict) -> int:
-    reserved = {s['port'] for s in registry['services']}
+    reserved = {s['port'] for s in registry['instances']}
     for port in range(DEFAULT_START_PORT, 1023, -1):
         if port not in reserved and not endpoint_alive(port):
             return port
     raise RuntimeError('No free MCP ports available')
 
 
-def add_service(registry: dict, file: str, port: int, args: list[str] | None = None) -> dict:
+def add_service(registry: dict, file: str, port: int, args: list[str] | None = None, *, source: str, name: str) -> dict:
     path = Path(file).expanduser().resolve(strict=True)
     if not path.is_file() or path.suffix != '.py':
         raise ValueError('Expected an existing Python .py file')
     if not 1024 <= port <= 65535:
         raise ValueError('Port must be 1024..65535')
-    if any(item['port'] == port for item in registry['services']):
+    if any(item['port'] == port for item in registry['instances']):
         raise ValueError('Port is already registered')
     if endpoint_alive(port):
         raise ValueError('Port is already occupied')
-    service = {'name': path.parent.name or path.stem, 'file': str(path), 'port': port, 'args': list(args or []), 'pid': None, 'starttime': None}
-    registry['services'].append(service)
+    service = {'source': source, 'name': name, 'file': str(path), 'port': port, 'args': list(args or []), 'pid': None, 'starttime': None}
+    registry['instances'].append(service)
     save_registry(registry)
     return service
 
@@ -152,7 +143,7 @@ def start_service(service: dict, registry: dict) -> None:
     service['pid'] = process.pid
     service['starttime'] = process_fingerprint(process.pid)
     save_registry(registry)
-    print(f"Started PID {process.pid}; log: {logfile}")
+
 
 
 def stop_service(service: dict, registry: dict, timeout: float = 5.0) -> None:
@@ -173,7 +164,7 @@ def stop_service(service: dict, registry: dict, timeout: float = 5.0) -> None:
     service['pid'] = None
     service['starttime'] = None
     save_registry(registry)
-    print('Stopped')
+
 
 
 def restart_service(service: dict, registry: dict) -> None:
@@ -183,35 +174,13 @@ def restart_service(service: dict, registry: dict) -> None:
 
 def delete_service(service: dict, registry: dict) -> None:
     stop_service(service, registry)
-    registry['services'].remove(service)
+    registry['instances'].remove(service)
     save_registry(registry)
-    print('Registration deleted. Source code, databases and logs are untouched.')
 
-
-def print_services(registry: dict) -> None:
-    print(f'\n MCP CONTROL PANEL {VERSION}')
-    print(' ' + '─' * 72)
-    print(f'  {"#":<4}{"SERVICE":<27}{"PORT":<9}{"STATUS":<16}PID')
-    print(' ' + '─' * 72)
-    for number, service in enumerate(registry['services'], 1):
-        s = status(service)
-        pid = owned_pid(service)
-        print(f'  {number:<4}{service["name"][:26]:<27}{service["port"]:<9}{s:<16}{pid or "-"}')
-    print(' ' + '─' * 72)
-    print('  A  Add MCP    Q  Quit')
 
 
 def git(path, *args):
     return subprocess.check_output(["git", "-C", str(path), *args], text=True, stderr=subprocess.STDOUT).strip()
-
-def install_root():
-    config = base_dir() / "config.json"
-    if config.exists():
-        return Path(json.loads(config.read_text())["install_root"])
-    root = Path(input(f"MCP installation directory [{base_dir() / 'MCP'}]: ").strip() or base_dir() / "MCP").expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    config.write_text(json.dumps({"install_root":str(root)},indent=2))
-    return root
 
 def manifest(root):
     m=json.loads((root/"mcp.json").read_text())
@@ -223,137 +192,6 @@ def manifest(root):
     if not entry.is_relative_to(root.resolve()) or not entry.is_file() or entry.suffix!=".py":
         raise ValueError("Invalid entrypoint")
     return m,entry
-
-def add_repository(registry,url):
-    match=re.fullmatch(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",url)
-    if not match or any(x in (".","..") for x in match.groups()):
-        raise ValueError("Expected GitHub repository URL")
-    root=install_root()/match.group(2)
-    if root.exists():
-        raise ValueError("Installation directory already exists")
-    if input("Install and run trusted repository code? [y/N]: ").lower()!="y":
-        return
-    subprocess.run(["git","clone","--",url,str(root)],check=True)
-    m,entry=manifest(root)
-    if any(x.get("id")==m["id"] for x in registry["services"]):
-        raise ValueError("Duplicate service ID")
-    suggested=suggest_port(registry)
-    port=int(input(f"Port [{suggested}]: ").strip() or suggested)
-    args=[]
-    for arg in m.get("arguments",[]):
-        value=input(arg["name"]+": ").strip()
-        if arg.get("required") and not value:
-            raise ValueError("Required argument missing")
-        if arg.get("type")=="path" and value:
-            value=str(Path(value).expanduser().resolve())
-            if Path(value).is_relative_to(root.resolve()):
-                raise ValueError("Persistent data must be outside repository")
-        args.append(value)
-    service=add_service(registry,str(entry),port,args)
-    service.update(id=m["id"],name=m["name"],version=m["version"],repository=url,checkout=str(root),revision=git(root,"rev-parse","HEAD"))
-    save_registry(registry)
-    start_service(service,registry)
-
-def update_service(service,registry):
-    if not service.get("checkout"):
-        raise ValueError("Not a Git-managed service")
-    root=Path(service["checkout"])
-    if git(root,"status","--porcelain"):
-        raise ValueError("Local changes: update refused")
-    git(root,"fetch")
-    old=git(root,"rev-parse","HEAD")
-    new=git(root,"rev-parse","@{upstream}")
-    if old==new:
-        print("Already current")
-        return
-    if input(f"Update {old[:8]} -> {new[:8]}? [y/N]: ").lower()!="y":
-        return
-    running=bool(owned_pid(service))
-    previous=service.copy()
-    stop_service(service,registry)
-    try:
-        git(root,"merge","--ff-only",new)
-        m,entry=manifest(root)
-        if m["id"]!=service["id"] or len(m.get("arguments",[]))!=len(service["args"]):
-            raise ValueError("Manifest configuration changed")
-        service.update(file=str(entry),version=m["version"],revision=new)
-        save_registry(registry)
-        if running:
-            start_service(service,registry)
-            deadline=time.monotonic()+10
-            while time.monotonic()<deadline and owned_pid(service) and not endpoint_alive(service["port"]):
-                time.sleep(.2)
-            if not owned_pid(service) or not endpoint_alive(service["port"]):
-                raise RuntimeError("Updated service failed startup")
-    except Exception:
-        stop_service(service,registry)
-        git(root,"reset","--keep",old)
-        service.update(previous,pid=None,starttime=None)
-        save_registry(registry)
-        if running:
-            start_service(service,registry)
-        raise
-
-def add_interactive(registry: dict) -> None:
-    file = input('GitHub repository or Python file: ').strip()
-    if file.startswith('https://github.com/'):
-        return add_repository(registry,file)
-    if not file:
-        return
-    suggested = suggest_port(registry)
-    response = input(f'Port [{suggested}]: ').strip()
-    port = int(response) if response else suggested
-    # Keep argument splitting predictable; extra arguments are provided as one JSON array.
-    response = input('Script arguments as JSON array [ [] ]: ').strip()
-    args = json.loads(response) if response else []
-    if not isinstance(args, list) or not all(isinstance(s, str) for s in args):
-        raise ValueError('Arguments must be a JSON string array')
-    service = add_service(registry, file, port, args)
-    print(f'Registered {service["name"]}.')
-    start_service(service, registry)
-
-
-def service_menu(service: dict, registry: dict) -> None:
-    while service in registry['services']:
-        print(f'\n {service["name"]}  {service["port"]}  {status(service)}')
-        print(f' Python: {service["file"]}')
-        print(' 1 Start    2 Stop    3 Restart    4 Update    5 Delete    0 Back')
-        action = input(' Select: ').strip()
-        try:
-            if action == '1':
-                start_service(service, registry)
-            elif action == '2':
-                stop_service(service, registry)
-            elif action == '3':
-                restart_service(service, registry)
-            elif action == '4':
-                update_service(service,registry)
-            elif action == '5':
-                if input('Oletko varma?! [y/N]: ').lower() == 'y':
-                    delete_service(service, registry)
-                    return
-            elif action == '0':
-                return
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
-            print('ERROR:', error)
-
-
-def run_menu() -> None:
-    install_root()
-    registry = load_registry()
-    while True:
-        print_services(registry)
-        action = input(' Select: ').strip()
-        if action.lower() == 'q':
-            return
-        if action.lower() == 'a':
-            try:
-                add_interactive(registry)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
-                print('ERROR:', error)
-        elif action.isdigit() and 1 <= int(action) <= len(registry['services']):
-            service_menu(registry['services'][int(action) - 1], registry)
-
 
 @contextmanager
 def single_panel():
