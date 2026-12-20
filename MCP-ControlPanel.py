@@ -1,4 +1,6 @@
 import curses
+import curses.textpad
+import time
 import json
 import subprocess
 from pathlib import Path
@@ -16,18 +18,95 @@ def main(screen,core):
     selected=0
     message=''
     def prompt(label,default=''):
-        curses.echo()
         screen.timeout(-1)
+        value=str(default)
+        cursor=len(value)
         try:
-            screen.erase()
-            screen.addstr(0,0,label)
-            screen.addstr(1,0,str(default))
-            screen.refresh()
-            value=screen.getstr(2,0).decode()
-            return value or str(default)
+            while True:
+                screen.erase()
+                h,w=screen.getmaxyx()
+                if h<5 or w<12:
+                    screen.addnstr(0,0,'Resize terminal',max(1,w-1))
+                    if screen.getch()==27: raise ValueError('Cancelled')
+                    continue
+                screen.addnstr(0,0,label,w-1)
+                start=max(0,cursor-w+3)
+                screen.addnstr(2,0,value[start:],w-1)
+                screen.addnstr(4 if h>5 else 3,0,'Enter: accept  Esc: cancel',w-1)
+                screen.move(2,cursor-start)
+                screen.refresh()
+                k=screen.get_wch()
+                if k in ('\n','\r'): return value
+                if k=='\x1b': raise ValueError('Cancelled')
+                if k==curses.KEY_LEFT: cursor=max(0,cursor-1)
+                elif k==curses.KEY_RIGHT: cursor=min(len(value),cursor+1)
+                elif k==curses.KEY_HOME: cursor=0
+                elif k==curses.KEY_END: cursor=len(value)
+                elif k in (curses.KEY_BACKSPACE,'\x7f','\b'):
+                    if cursor: value=value[:cursor-1]+value[cursor:];cursor-=1
+                elif k==curses.KEY_DC: value=value[:cursor]+value[cursor+1:]
+                elif isinstance(k,str) and k.isprintable():
+                    value=value[:cursor]+k+value[cursor:];cursor+=1
         finally:
-            curses.noecho()
             screen.timeout(500)
+    def show_logs(row):
+        p=core.logs_dir()/f"{row['port']}.log"
+        offset=0
+        while True:
+            screen.erase()
+            h,w=screen.getmaxyx()
+            if p.exists():
+                with p.open('rb') as stream:
+                    stream.seek(max(0,p.stat().st_size-262144))
+                    lines=stream.read().decode(errors='replace').splitlines()
+            else: lines=['No log yet']
+            end=max(0,len(lines)-offset)
+            for i,v in enumerate(lines[max(0,end-max(1,h-2)):end]):
+                screen.addnstr(i,0,v.replace('\t','    '),max(1,w-1))
+            if h>1: screen.addnstr(h-2,0,'Up/Down: scroll  Esc: back',max(1,w-1))
+            screen.refresh()
+            k=screen.getch()
+            if k in (27,ord('q')): return
+            if k==curses.KEY_UP: offset=min(len(lines),offset+1)
+            if k==curses.KEY_DOWN: offset=max(0,offset-1)
+    def update_source(source):
+        if not source.get('checkout'): raise ValueError('Not a Git source')
+        root=Path(source['checkout'])
+        if core.git(root,'status','--porcelain'): raise ValueError('Local changes')
+        core.git(root,'fetch')
+        old=core.git(root,'rev-parse','HEAD')
+        new=core.git(root,'rev-parse','@{upstream}')
+        if old==new: return
+        if prompt(f'Update {old[:8]} -> {new[:8]}? [y/N]').lower()!='y': return
+        key=next(k for k,v in sources.items() if v is source)
+        instances=[x for x in services if x.get('source')==key]
+        running=[x for x in instances if core.owned_pid(x)]
+        previous=source.copy()
+        snapshots=[(x,x.copy()) for x in instances]
+        old_manifest,_=core.manifest(root)
+        try:
+            for x in running: core.stop_service(x,registry)
+            core.git(root,'merge','--ff-only',new)
+            m,entry=core.manifest(root)
+            if m['id']!=old_manifest['id'] or m.get('arguments',[])!=old_manifest.get('arguments',[]): raise ValueError('Manifest arguments changed')
+            source.update(file=str(entry),version=m['version'],revision=new)
+            for x in instances: x.update(file=str(entry),version=m['version'],revision=new)
+            core.save_registry(registry)
+            for x in running:
+                core.start_service(x,registry)
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline and core.owned_pid(x) and not core.endpoint_alive(x['port']): time.sleep(.2)
+                if not core.owned_pid(x) or not core.endpoint_alive(x['port']): raise RuntimeError('Startup failed')
+        except Exception:
+            for x in running:
+                if core.owned_pid(x): core.stop_service(x,registry)
+            core.git(root,'reset','--keep',old)
+            source.clear();source.update(previous)
+            for x,snapshot in snapshots:
+                x.clear();x.update(snapshot,pid=None,starttime=None)
+            core.save_registry(registry)
+            for x in running: core.start_service(x,registry)
+            raise
     def catalog():
         return json.loads(catalog_path.read_text())['sources']
     def install(url):
@@ -97,7 +176,7 @@ def main(screen,core):
             if tab==1: label+='  '+row.get('version','')
             line(3+i-offset,label,curses.A_REVERSE if i==selected else 0)
         line(h-3,message)
-        line(h-2,('A add E edit S start T stop R restart D delete L logs' if tab==0 else 'A install N new instance' if tab==1 else 'Enter install R refresh')+' | Tab Q quit')
+        line(h-2,('A add E edit S start T stop R restart D delete L logs' if tab==0 else 'A install N new instance U update' if tab==1 else 'Enter install R refresh')+' | Tab Q quit')
         screen.refresh()
         k=screen.getch()
         if k in (ord('q'),27): return
@@ -114,13 +193,11 @@ def main(screen,core):
                     if k==ord('d') and prompt('Delete instance? [y/N]').lower()!='y': continue
                     {ord('s'):core.start_service,ord('t'):core.stop_service,ord('r'):core.restart_service,ord('d'):core.delete_service}[k](row,registry)
                 elif row and k==ord('l'):
-                    p=core.logs_dir()/f"{row['port']}.log"
-                    curses.def_prog_mode();curses.endwin()
-                    try: subprocess.run(['less',str(p)])
-                    finally: curses.reset_prog_mode();screen.refresh()
+                    show_logs(row)
             elif tab==1:
                 if k==ord('a'): install(prompt('GitHub URL'))
                 elif row and k in (ord('n'),10): configure(row)
+                elif row and k==ord('u'): update_source(row)
             elif tab==2:
                 if k==ord('r'):
                     with urllib.request.urlopen('https://raw.githubusercontent.com/Th3Hypn0tist/MCP-ControlPanel/main/catalog.json',timeout=15) as response:
