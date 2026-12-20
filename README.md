@@ -1,55 +1,81 @@
-# MCP-ControlPanel 1.0.0
+# MCP-ControlPanel 1.3.0
 
-Minimal terminal-based launcher and process supervisor for local MCP services. **Linux, Python 3.10+, standard library only; zero third-party dependencies.**
+A local curses control panel for small, standalone MCP servers. Linux, Python 3.10+ and Git; no third-party Python packages.
 
 ## Start
 
 ```bash
-python3 panel.py
+python3 MCP-ControlPanel.py
 ```
 
-The numbered menu lists registered services with their ports, status and process IDs. Choose **A** to register an MCP server by its absolute Python file path, port and optional JSON array of script arguments. Default port suggestion starts at **9999** and decreases to the next unregistered and currently free port. Registration starts the service. Select a service number for **Start / Stop / Restart / Delete**. Delete removes its registry entry, not its Python file, database, workspace or log.
+- **Catalog:** Enter installs a selected catalog entry. R refreshes the catalog from GitHub without installing or updating any server. The downloaded catalog is cached locally; the tracked catalog remains unchanged.
+- **Sources:** A installs from a trusted GitHub URL, N creates an instance, U fetches and applies a fast-forward source update, D unregisters an unused source (keeps its checkout).
+- **Instances:** E edits the selected instance, S starts, T stops, R restarts, D deletes the registry entry, L opens its logs. A opens the Sources tab.
+- Tab changes tab. Up/Down selects. Q exits; running MCP servers remain running.
 
-Services run independently of the panel terminal session. Quitting the panel does **not** terminate servers. A subsequent launch reconnects to processes started by the panel using the Linux `/proc/<pid>/stat` start timestamp to avoid confusing reused PIDs. A service occupying a port without a matching managed PID is shown as `PORT BUSY` and is **never terminated** by the panel.
+On first install, choose an installation directory. Each source is cloned once and can supply multiple independent instances. An existing checkout can be registered again if its origin matches the requested URL. Each instance has its own name, port, arguments and log. Port suggestions start at 9999 and decrease.
 
-The panel stores its configuration in `registry.json` (created on first registration). Service logs go to `logs/<port>.log`. These local files are ignored by Git. Each service runs with the **same operating-system privileges as the panel**. Register only trusted Python scripts. There is intentionally no remote UI, shell command execution, port forwarding or automatic process import.
+In the parameter form, Tab/Up/Down changes field, Left/Right moves within a field, F4 opens a path browser (Enter opens/selects, F2 selects the current directory), F2 saves, Esc cancels. New instances are saved stopped; start them explicitly. A running instance uses **Save & Restart**, restoring its previous configuration and attempting to restart it if the new configuration fails.
 
-## Launch arguments and port convention
+## Example: two FS-MCP instances
 
-A service is launched as:
+Install FS-MCP from Catalog, then use N twice in Sources.
+
+| Parameter | GitHub history | Development |
+|---|---|---|
+| Name | github-ro | development-rw |
+| Port | 9999 | 9998 |
+| workspace | /home/user/github-ro | /home/user/development |
+| config | /home/user/config/fs-ro.json | /home/user/config/fs-rw.json |
+
+Create the JSON configurations separately following the FS-MCP documentation. For backup repositories, use an operating-system read-only bind mount in addition to the FS-MCP read-only configuration. The panel does not modify filesystem permissions or provide a sandbox.
+
+For SymbolicMemoryMCP, the database path is its per-instance parameter. A new database filename can be typed directly.
+
+## Source contract
+
+A compatible repository includes an `mcp.json` manifest:
+
+```json
+{
+  "manifest_version": "1.0.0",
+  "id": "EXAMPLE",
+  "name": "Example MCP",
+  "version": "1.0.0",
+  "entrypoint": "server.py",
+  "runtime": "python3",
+  "dependencies": [],
+  "arguments": [
+    {"name": "database", "type": "path", "required": true}
+  ]
+}
+```
+
+Arguments are positional, in manifest order. The panel appends the port last:
 
 ```text
-<current Python interpreter> <absolute-script-path> [script arguments ...] <port>
+python3 /absolute/source/server.py /absolute/data/database.sqlite 9999
 ```
 
-The panel always appends the port **as the final positional argument**. MCP servers must follow that convention to be compatible. For example, FS-MCP requires one argument before the port: the absolute workspace path.
+Keep data and configuration paths outside the source checkout. The panel rejects paths inside that checkout. To update a source, its working tree must be clean. The panel stops its running instances, updates the shared checkout once and restarts those instances. If the manifest's argument contract changes or startup fails, it attempts to restore the previous revision and running instances. Local modifications are not overwritten. Removing a source requires deleting its instances first; neither action deletes source files or data.
 
-```text
-Python file: /home/user/FS-MCP/fs_mcp.py
-Port: 9999
-Script arguments as JSON array: ["/home/user/workspace"]
+To add a tool to the shared catalog, add its unique ID, name and GitHub URL to the `sources` array in `catalog.json`.
+
+## Local state and boundaries
+
+- `registry.json`: version 2 sources and instances, atomically replaced. Prototype version 1 registries are not migrated.
+- `config.json`: installation directory.
+- `catalog.cache.json`: locally refreshed catalog.
+- `logs/<instance-id>.log`: stdout and stderr, retained across port changes.
+- A single panel session is enforced by Linux flock.
+- Process ownership is checked using Linux PID and /proc start time. Unmanaged processes are not terminated.
+- Status and startup checks verify a loopback TCP listener, not an MCP handshake. Start waits up to 10 seconds.
+- No automatic boot startup, no remote access or privilege separation. Services run with the local user's privileges. Install only trusted repositories. Detached child processes are not supervised.
+
+## Tests
+
+```bash
+python3 -m unittest -v test_panel.py
 ```
 
-**Important:** the existing FastAPI-based SymbolicMemoryMCP `server.py` is an ASGI application, not yet a standalone command-line server. The panel cannot launch it directly until that repository is updated to accept this startup convention. An existing MCP server that cannot accept the final port argument needs a small wrapper, or its own launcher changes.
-
-## Scope
-
-- CLI menu only: add, status, start, stop, restart, delete.
-- Single panel instance protected by a Linux `flock` lock file.
-- Atomic configuration file replacement (`os.replace` + file `fsync`).
-- Logs stdout and stderr per port.
-- No control over unrelated processes.
-- Zero external dependencies.
-
-### Known limitations
-
-- Linux-only process identity verification (`/proc`).
-- Services do not automatically start after an OS reboot; they are started through the panel.
-- The status check tests the local listening TCP port, not the MCP initialize handshake.
-- The port must be accepted as the final positional command-line argument.
-- If a service spawns its own detached children, stopping the registered parent does not stop those children.
-- The panel must run under a trusted local user account; no role or user separation is implemented.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+MIT license.

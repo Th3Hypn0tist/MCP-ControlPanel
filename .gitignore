@@ -8,3 +8,7 @@ logs/
 MCP/
 config.json
 data/
+
+
+catalog.cache.json
+catalog.cache.tmp

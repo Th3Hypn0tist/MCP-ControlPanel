@@ -1,6 +1,4 @@
 import curses
-import curses.textpad
-import time
 import json
 import subprocess
 from pathlib import Path
@@ -13,7 +11,7 @@ def main(screen,core):
     registry=core.load_registry()
     sources=registry.setdefault('sources',{})
     services=registry['instances']
-    catalog_path=core.base_dir()/'catalog.json'
+    catalog_path=core.base_dir()/'catalog.cache.json'
     tab=0
     selected=0
     message=''
@@ -50,7 +48,7 @@ def main(screen,core):
         finally:
             screen.timeout(500)
     def show_logs(row):
-        p=core.logs_dir()/f"{row['port']}.log"
+        p=core.logs_dir()/f"{row.get('id',row['port'])}.log"
         offset=0
         while True:
             screen.erase()
@@ -70,45 +68,15 @@ def main(screen,core):
             if k==curses.KEY_UP: offset=min(len(lines),offset+1)
             if k==curses.KEY_DOWN: offset=max(0,offset-1)
     def update_source(source):
-        if not source.get('checkout'): raise ValueError('Not a Git source')
         root=Path(source['checkout'])
-        if core.git(root,'status','--porcelain'): raise ValueError('Local changes')
         core.git(root,'fetch')
         old=core.git(root,'rev-parse','HEAD')
         new=core.git(root,'rev-parse','@{upstream}')
-        if old==new: return
-        if prompt(f'Update {old[:8]} -> {new[:8]}? [y/N]').lower()!='y': return
-        key=next(k for k,v in sources.items() if v is source)
-        instances=[x for x in services if x.get('source')==key]
-        running=[x for x in instances if core.owned_pid(x)]
-        previous=source.copy()
-        snapshots=[(x,x.copy()) for x in instances]
-        old_manifest,_=core.manifest(root)
-        try:
-            for x in running: core.stop_service(x,registry)
-            core.git(root,'merge','--ff-only',new)
-            m,entry=core.manifest(root)
-            if m['id']!=old_manifest['id'] or m.get('arguments',[])!=old_manifest.get('arguments',[]): raise ValueError('Manifest arguments changed')
-            source.update(file=str(entry),version=m['version'],revision=new)
-            for x in instances: x.update(file=str(entry),version=m['version'],revision=new)
-            core.save_registry(registry)
-            for x in running:
-                core.start_service(x,registry)
-                deadline=time.monotonic()+10
-                while time.monotonic()<deadline and core.owned_pid(x) and not core.endpoint_alive(x['port']): time.sleep(.2)
-                if not core.owned_pid(x) or not core.endpoint_alive(x['port']): raise RuntimeError('Startup failed')
-        except Exception:
-            for x in running:
-                if core.owned_pid(x): core.stop_service(x,registry)
-            core.git(root,'reset','--keep',old)
-            source.clear();source.update(previous)
-            for x,snapshot in snapshots:
-                x.clear();x.update(snapshot,pid=None,starttime=None)
-            core.save_registry(registry)
-            for x in running: core.start_service(x,registry)
-            raise
+        if old!=new and prompt(f'Update {old[:8]} -> {new[:8]}? [y/N]').lower()=='y':
+            core.update_source(registry,source['id'],new)
     def catalog():
-        return json.loads(catalog_path.read_text())['sources']
+        path=catalog_path if catalog_path.exists() else core.base_dir()/'catalog.json'
+        return json.loads(path.read_text())['sources']
     def install(url):
         import re
         match=re.fullmatch(r'https://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?',url)
@@ -122,38 +90,122 @@ def main(screen,core):
             config.write_text(json.dumps({'install_root':str(root)}))
         root.mkdir(parents=True,exist_ok=True)
         checkout=root/match.group(2)
-        if checkout.exists(): raise ValueError('Checkout already exists')
         if prompt('Install trusted code? [y/N]').lower()!='y': return
-        subprocess.run(['git','clone','--',url,str(checkout)],check=True,capture_output=True)
+        if checkout.exists():
+            remote=core.git(checkout,'remote','get-url','origin')
+            if remote.removesuffix('.git').rstrip('/') != url.removesuffix('.git').rstrip('/'):
+                raise ValueError('Existing checkout has a different origin')
+            if Path(core.git(checkout,'rev-parse','--show-toplevel')).resolve()!=checkout.resolve():
+                raise ValueError('Not a standalone checkout')
+        else:
+            subprocess.run(['git','clone','--',url,str(checkout)],check=True,capture_output=True)
         m,entry=core.manifest(checkout)
         if m['id'] in sources: raise ValueError('Source already registered')
         sources[m['id']]={'id':m['id'],'name':m['name'],'file':str(entry),'checkout':str(checkout),'repository':url,'version':m['version'],'revision':core.git(checkout,'rev-parse','HEAD')}
         core.save_registry(registry)
+    def browse(value):
+        current=Path(value or '~').expanduser().resolve()
+        if not current.is_dir(): current=current.parent
+        while not current.is_dir() and current!=current.parent: current=current.parent
+        index=0
+        while True:
+            screen.erase()
+            h,w=screen.getmaxyx()
+            try:
+                entries=[current.parent]+sorted(current.iterdir(),key=lambda p:(not p.is_dir(),p.name.lower()))
+            except OSError:
+                entries=[current.parent]
+            index=max(0,min(index,len(entries)-1))
+            offset=max(0,index-max(0,h-4))
+            if h>2:
+                screen.addnstr(0,0,str(current),max(1,w-1))
+                screen.addnstr(1,0,'Enter: open/select  F2: use directory  Esc: back',max(1,w-1))
+                for i,path in enumerate(entries[offset:offset+max(0,h-3)],offset):
+                    label='..' if i==0 else path.name+('/' if path.is_dir() else '')
+                    screen.addnstr(2+i-offset,0,label,max(1,w-1),curses.A_REVERSE if i==index else 0)
+            screen.refresh()
+            k=screen.getch()
+            if k==27: return value
+            if k==curses.KEY_F2: return str(current)
+            if k==curses.KEY_UP: index-=1
+            if k==curses.KEY_DOWN: index+=1
+            if k in (10,13,curses.KEY_ENTER):
+                path=entries[index]
+                if path.is_dir(): current=path;index=0
+                else: return str(path)
+
+    def form(fields, running, submit):
+        values=[str(field[1]) for field in fields]
+        index=0
+        cursor=len(values[0])
+        error=''
+        screen.timeout(-1)
+        try:
+            while True:
+                screen.erase()
+                h,w=screen.getmaxyx()
+                if h<7 or w<24:
+                    screen.addnstr(0,0,'Resize terminal',max(1,w-1))
+                    if screen.getch()==27: return
+                    continue
+                screen.addnstr(0,0,'Instance parameters',w-1,curses.A_BOLD)
+                offset=max(0,index-(h-5)//2+1)
+                for i,(label,_,kind) in enumerate(fields[offset:offset+(h-5)//2],offset):
+                    y=1+2*(i-offset)
+                    screen.addnstr(y,0,label,w-1)
+                    start=max(0,cursor-w+3) if i==index else 0
+                    screen.addnstr(y+1,0,values[i][start:],w-1,curses.A_REVERSE if i==index else 0)
+                    if i==index: active=(y+1,cursor-start)
+                screen.addnstr(h-3,0,error,w-1)
+                screen.addnstr(h-2,0,'Tab/Up/Down: field  F4: browse  Esc: cancel',w-1)
+                screen.addnstr(h-1,0,'F2: Save & Restart' if running else 'F2: Save',w-1)
+                screen.move(*active)
+                screen.refresh()
+                k=screen.get_wch()
+                value=values[index]
+                if k=='\x1b': return
+                if k==curses.KEY_F2:
+                    try:
+                        submit(values)
+                        return
+                    except Exception as e:
+                        error=str(e)
+                    continue
+                if k in ('\t','\n','\r',curses.KEY_DOWN,curses.KEY_UP,curses.KEY_BTAB):
+                    index=(index+(-1 if k in (curses.KEY_UP,curses.KEY_BTAB) else 1))%len(fields)
+                    cursor=len(values[index])
+                elif k==curses.KEY_F4 and fields[index][2]=='path':
+                    values[index]=browse(value);cursor=len(values[index])
+                elif k==curses.KEY_LEFT: cursor=max(0,cursor-1)
+                elif k==curses.KEY_RIGHT: cursor=min(len(value),cursor+1)
+                elif k==curses.KEY_HOME: cursor=0
+                elif k==curses.KEY_END: cursor=len(value)
+                elif k in (curses.KEY_BACKSPACE,'\x7f','\b'):
+                    if cursor: values[index]=value[:cursor-1]+value[cursor:];cursor-=1
+                elif k==curses.KEY_DC: values[index]=value[:cursor]+value[cursor+1:]
+                elif isinstance(k,str) and k.isprintable():
+                    values[index]=value[:cursor]+k+value[cursor:];cursor+=1
+        finally:
+            screen.timeout(500)
+
     def configure(source,old=None):
-        name=prompt('Instance name',old['name'] if old else source['name'])
-        port=int(prompt('Port',old['port'] if old else core.suggest_port(registry)))
-        if not 1024<=port<=65535 or any(x is not old and x['port']==port for x in services):
-            raise ValueError('Invalid or duplicate port')
-        if (not old or port!=old['port']) and core.endpoint_alive(port): raise ValueError('Port occupied')
-        args=[]
-        if source.get('checkout'):
-            m,_=core.manifest(Path(source['checkout']))
-            for i,arg in enumerate(m.get('arguments',[])):
-                v=prompt(arg['name'],old['args'][i] if old and i<len(old['args']) else '')
-                if arg.get('required') and not v: raise ValueError('Required argument')
-                if arg.get('type')=='path' and v:
-                    v=str(Path(v).expanduser().resolve())
-                    if Path(v).is_relative_to(Path(source['checkout']).resolve()): raise ValueError('Data must be outside source')
-                args.append(v)
-        else:
-            args=json.loads(prompt('Arguments JSON',json.dumps(old.get('args',[]) if old else [])))
-            if not isinstance(args,list) or not all(isinstance(v,str) for v in args): raise ValueError('Expected string array')
-        if old:
-            if core.owned_pid(old): raise ValueError('Stop instance before editing')
-            old.update(name=name,port=port,args=args)
-        else:
-            core.add_service(registry,source['file'],port,args,name=name,source=next(k for k,v in sources.items() if v is source))
-        core.save_registry(registry)
+        m,_=core.manifest(Path(source['checkout']))
+        specs=m.get('arguments',[])
+        fields=[('Instance name',old['name'] if old else source['name'],'text'),
+                ('Port',old['port'] if old else core.suggest_port(registry),'text')]
+        for i,arg in enumerate(specs):
+            fields.append((arg['name']+(' *' if arg.get('required') else ''),
+                           old['args'][i] if old and i<len(old['args']) else '',
+                           arg.get('type','text')))
+        running=bool(old and core.owned_pid(old))
+        def submit(values):
+            name,port=values[0].strip(),int(values[1])
+            args=core.instance_arguments(specs,values[2:],source['checkout'])
+            if old:
+                core.edit_service(old,registry,name=name,port=port,args=args,restart=running)
+            else:
+                core.add_service(registry,source['file'],port,args,name=name,source=source['id'])
+        form(fields,running,submit)
     screen.keypad(True)
     screen.timeout(500)
     while True:
@@ -175,7 +227,7 @@ def main(screen,core):
             if tab==1: label+='  '+row.get('version','')
             line(3+i-offset,label,curses.A_REVERSE if i==selected else 0)
         line(h-3,message)
-        line(h-2,('A add E edit S start T stop R restart D delete L logs' if tab==0 else 'A install N new instance U update' if tab==1 else 'Enter install R refresh')+' | Tab Q quit')
+        line(h-2,('A add E edit S start T stop R restart D delete L logs' if tab==0 else 'A install N new instance U update D remove' if tab==1 else 'Enter install R refresh')+' | Tab Q quit')
         screen.refresh()
         k=screen.getch()
         if k in (ord('q'),27): return
@@ -197,6 +249,8 @@ def main(screen,core):
                 if k==ord('a'): install(prompt('GitHub URL'))
                 elif row and k in (ord('n'),10): configure(row)
                 elif row and k==ord('u'): update_source(row)
+                elif row and k==ord('d') and prompt('Unregister source (keep files)? [y/N]').lower()=='y':
+                    core.remove_source(registry,row['id'])
             elif tab==2:
                 if k==ord('r'):
                     with urllib.request.urlopen('https://raw.githubusercontent.com/Th3Hypn0tist/MCP-ControlPanel/main/catalog.json',timeout=15) as response:
@@ -210,5 +264,5 @@ def main(screen,core):
         except Exception as e: message=str(e)
 if __name__=='__main__':
     import panel
-    with panel.single_panel():
-        run(panel)
+    panel.main()
+

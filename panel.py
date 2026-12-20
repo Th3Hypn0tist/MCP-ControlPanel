@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MCP Control Panel 1.2.0: local, dependency-free MCP process supervisor."""
+"""MCP Control Panel 1.3.0: local, dependency-free MCP process supervisor."""
 from __future__ import annotations
 
 import argparse
@@ -12,12 +12,14 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from contextlib import contextmanager
 
-VERSION = '1.2.0'
+VERSION = '1.3.0'
 DEFAULT_START_PORT = 9999
 REGISTRY_VERSION = 2
+_children = {}
 
 
 def base_dir() -> Path:
@@ -37,7 +39,7 @@ def load_registry() -> dict:
     if not path.exists():
         return {'version': REGISTRY_VERSION, 'instances': [], 'sources': {}}
     data = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('instances'), list):
+    if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('instances'), list) or not isinstance(data.get('sources'), dict):
         raise ValueError('Unsupported or invalid registry.json')
     return data
 
@@ -78,6 +80,9 @@ def process_fingerprint(pid: int) -> str | None:
 
 
 def owned_pid(service: dict) -> int | None:
+    for child_pid, child in list(_children.items()):
+        if child.poll() is not None:
+            _children.pop(child_pid, None)
     pid = service.get('pid')
     fingerprint = service.get('starttime')
     if pid_alive(pid) and fingerprint and fingerprint == process_fingerprint(pid):
@@ -119,9 +124,17 @@ def add_service(registry: dict, file: str, port: int, args: list[str] | None = N
         raise ValueError('Port is already registered')
     if endpoint_alive(port):
         raise ValueError('Port is already occupied')
-    service = {'source': source, 'name': name, 'file': str(path), 'port': port, 'args': list(args or []), 'pid': None, 'starttime': None}
+    if not name.strip():
+        raise ValueError('Instance name is required')
+    if source not in registry['sources']:
+        raise ValueError('Unknown source')
+    service = {'id': uuid.uuid4().hex, 'source': source, 'name': name, 'file': str(path), 'port': port, 'args': list(args or []), 'pid': None, 'starttime': None}
     registry['instances'].append(service)
-    save_registry(registry)
+    try:
+        save_registry(registry)
+    except Exception:
+        registry['instances'].remove(service)
+        raise
     return service
 
 
@@ -134,16 +147,37 @@ def start_service(service: dict, registry: dict) -> None:
     if not path.is_file():
         raise FileNotFoundError(f'Python file missing: {path}')
     logs_dir().mkdir(exist_ok=True)
-    logfile = logs_dir() / f"{service['port']}.log"
+    logfile = logs_dir() / f"{service.get('id', service['port'])}.log"
     # Python file + optional script arguments + port as final positional parameter.
     # FS-MCP requires workspace as an optional argument before the port.
     command = [sys.executable, str(path), *service.get('args', []), str(service['port'])]
     with logfile.open('ab') as stream:
         process = subprocess.Popen(command, cwd=str(path.parent), stdout=stream, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+    _children[process.pid] = process
     service['pid'] = process.pid
     service['starttime'] = process_fingerprint(process.pid)
-    save_registry(registry)
-
+    try:
+        if not service['starttime']:
+            raise RuntimeError('Process exited before registration')
+        save_registry(registry)
+        deadline = time.monotonic() + 10
+        while process.poll() is None and time.monotonic() < deadline:
+            if endpoint_alive(service['port'], timeout=.2):
+                return
+            time.sleep(.1)
+        raise RuntimeError('Startup failed; inspect instance logs')
+    except Exception:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        _children.pop(process.pid, None)
+        service.update(pid=None, starttime=None)
+        save_registry(registry)
+        raise
 
 
 def stop_service(service: dict, registry: dict, timeout: float = 5.0) -> None:
@@ -155,12 +189,23 @@ def stop_service(service: dict, registry: dict, timeout: float = 5.0) -> None:
         service['starttime'] = None
         save_registry(registry)
         return
-    os.kill(pid, signal.SIGTERM)
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
     deadline = time.monotonic() + timeout
     while owned_pid(service) and time.monotonic() < deadline:
         time.sleep(0.1)
     if owned_pid(service):
-        os.kill(pid, signal.SIGKILL)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 3
+        while owned_pid(service) and time.monotonic() < deadline:
+            time.sleep(.05)
+        if owned_pid(service):
+            raise RuntimeError('Process did not stop')
     service['pid'] = None
     service['starttime'] = None
     save_registry(registry)
@@ -177,6 +222,119 @@ def delete_service(service: dict, registry: dict) -> None:
     registry['instances'].remove(service)
     save_registry(registry)
 
+
+
+def edit_service(service, registry, *, name, port, args, restart=False):
+    if not name.strip():
+        raise ValueError('Instance name is required')
+    if not 1024 <= port <= 65535 or any(x is not service and x['port'] == port for x in registry['instances']):
+        raise ValueError('Invalid or duplicate port')
+    if port != service['port'] and endpoint_alive(port):
+        raise ValueError('Port occupied')
+    running = bool(owned_pid(service))
+    if running and not restart:
+        raise ValueError('Use Save & Restart for a running instance')
+    previous = service.copy()
+    if running:
+        stop_service(service, registry)
+    try:
+        service.update(name=name, port=port, args=list(args))
+        save_registry(registry)
+        if running:
+            start_service(service, registry)
+    except Exception as error:
+        if owned_pid(service):
+            stop_service(service, registry)
+        service.clear()
+        service.update(previous, pid=None, starttime=None)
+        save_registry(registry)
+        if running:
+            try:
+                start_service(service, registry)
+            except Exception as recovery:
+                raise RuntimeError(f'{error}; rollback restart failed: {recovery}') from error
+        raise
+
+
+def remove_source(registry, key):
+    if any(x['source'] == key for x in registry['instances']):
+        raise ValueError('Delete the source instances first')
+    source = registry['sources'].pop(key)
+    try:
+        save_registry(registry)
+    except Exception:
+        registry['sources'][key] = source
+        raise
+    # Keep checkout and all data on disk.
+
+
+def update_source(registry, key, new):
+    source = registry['sources'][key]
+    root = Path(source['checkout'])
+    if git(root, 'status', '--porcelain'):
+        raise ValueError('Local source changes')
+    old = git(root, 'rev-parse', 'HEAD')
+    if old == new:
+        return
+    git(root, 'merge-base', '--is-ancestor', old, new)
+    old_manifest, _ = manifest(root)
+    instances = [x for x in registry['instances'] if x['source'] == key]
+    running = [x for x in instances if owned_pid(x)]
+    previous = source.copy()
+    snapshots = [(x, x.copy()) for x in instances]
+    try:
+        for x in running:
+            stop_service(x, registry)
+        git(root, 'merge', '--ff-only', new)
+        m, entry = manifest(root)
+        if m['id'] != key or m.get('arguments', []) != old_manifest.get('arguments', []):
+            raise ValueError('Manifest arguments changed')
+        source.update(file=str(entry), version=m['version'], revision=new)
+        for x in instances:
+            x.update(file=str(entry))
+        save_registry(registry)
+        for x in running:
+            start_service(x, registry)
+    except Exception as error:
+        try:
+            for x in running:
+                if owned_pid(x):
+                    stop_service(x, registry)
+            if git(root, 'rev-parse', 'HEAD') != old:
+                git(root, 'reset', '--keep', old)
+            source.clear()
+            source.update(previous)
+            for x, snapshot in snapshots:
+                x.clear()
+                x.update(snapshot, pid=None, starttime=None)
+            save_registry(registry)
+            failures = []
+            for x in running:
+                try:
+                    start_service(x, registry)
+                except Exception as e:
+                    failures.append(f"{x['name']}: {e}")
+            if failures:
+                raise RuntimeError('; '.join(failures))
+        except Exception as recovery:
+            raise RuntimeError(f'{error}; rollback failed: {recovery}') from error
+        raise
+
+
+def instance_arguments(specs, values, checkout):
+    if len(specs) != len(values):
+        raise ValueError('Argument count does not match manifest')
+    result = []
+    for spec, value in zip(specs, values):
+        if spec.get('required') and not value.strip():
+            raise ValueError(f"{spec['name']} is required")
+        if spec.get('type') == 'path' and value:
+            path = Path(value).expanduser().resolve()
+            if path.is_relative_to(Path(checkout).resolve()):
+                raise ValueError('Data must be outside source checkout')
+            value = str(path)
+        result.append(value)
+    return result
 
 
 def git(path, *args):
@@ -218,3 +376,4 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
