@@ -372,8 +372,8 @@ def main() -> None:
     parser.parse_args()
     try:
         with single_panel():
-            from tui import run
-            run(sys.modules[__name__])
+            import runpy
+            runpy.run_path(str(base_dir() / 'MCP-ControlPanel.py'))['run'](sys.modules[__name__])
     except (KeyboardInterrupt, EOFError):
         print('\nExiting; MCP services remain running.')
 
