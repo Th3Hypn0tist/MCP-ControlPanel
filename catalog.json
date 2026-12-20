@@ -1,0 +1,15 @@
+{
+  "version": "1.0.0",
+  "sources": [
+    {
+      "id": "FS",
+      "name": "FS-MCP",
+      "repository": "https://github.com/Th3Hypn0tist/FS-MCP"
+    },
+    {
+      "id": "SM",
+      "name": "SymbolicMemoryMCP",
+      "repository": "https://github.com/Th3Hypn0tist/SymbolicMemoryMCP"
+    }
+  ]
+}
