@@ -16,9 +16,9 @@ import time
 from pathlib import Path
 from contextlib import contextmanager
 
-VERSION = '1.1.0'
+VERSION = '1.2.0'
 DEFAULT_START_PORT = 9999
-REGISTRY_VERSION = 1
+REGISTRY_VERSION = 2
 
 
 def base_dir() -> Path:
@@ -36,8 +36,16 @@ def logs_dir() -> Path:
 def load_registry() -> dict:
     path = registry_path()
     if not path.exists():
-        return {'version': REGISTRY_VERSION, 'services': []}
+        return {'version': REGISTRY_VERSION, 'services': [], 'sources': {}}
     data = json.loads(path.read_text(encoding='utf-8'))
+    if isinstance(data,dict) and data.get('version') == 1:
+        data['sources']={}
+        for service in data['services']:
+            key=service.get('id') or service['file']
+            data['sources'][key]={k:service[k] for k in ('id','name','file','repository','checkout','revision','version') if k in service}
+            service['source']=key
+        data['version']=2
+        save_registry(data)
     if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('services'), list):
         raise ValueError('Unsupported or invalid registry.json')
     return data
@@ -364,7 +372,8 @@ def main() -> None:
     parser.parse_args()
     try:
         with single_panel():
-            run_menu()
+            from tui import run
+            run(sys.modules[__name__])
     except (KeyboardInterrupt, EOFError):
         print('\nExiting; MCP services remain running.')
 
