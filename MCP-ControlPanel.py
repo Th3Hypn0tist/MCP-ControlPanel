@@ -12,7 +12,7 @@ def run(core):
 def main(screen,core):
     registry=core.load_registry()
     sources=registry.setdefault('sources',{})
-    services=registry['services']
+    services=registry['instances']
     catalog_path=core.base_dir()/'catalog.json'
     tab=0
     selected=0
@@ -152,8 +152,7 @@ def main(screen,core):
             if core.owned_pid(old): raise ValueError('Stop instance before editing')
             old.update(name=name,port=port,args=args)
         else:
-            service=core.add_service(registry,source['file'],port,args)
-            service.update(name=name,source=next(k for k,v in sources.items() if v is source))
+            core.add_service(registry,source['file'],port,args,name=name,source=next(k for k,v in sources.items() if v is source))
         core.save_registry(registry)
     screen.keypad(True)
     screen.timeout(500)
