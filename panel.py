@@ -34,13 +34,20 @@ def logs_dir() -> Path:
     return base_dir() / 'logs'
 
 
+class RegistryError(ValueError):
+    pass
+
+
 def load_registry() -> dict:
     path = registry_path()
     if not path.exists():
         return {'version': REGISTRY_VERSION, 'instances': [], 'sources': {}}
-    data = json.loads(path.read_text(encoding='utf-8'))
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RegistryError(f'Cannot read registry.json: {exc}') from None
     if not isinstance(data, dict) or data.get('version') != REGISTRY_VERSION or not isinstance(data.get('instances'), list) or not isinstance(data.get('sources'), dict):
-        raise ValueError('Unsupported or invalid registry.json')
+        raise RegistryError('Unsupported or invalid registry.json.')
     return data
 
 
@@ -374,8 +381,13 @@ def main() -> None:
         with single_panel():
             import runpy
             runpy.run_path(str(base_dir() / 'MCP-ControlPanel.py'))['run'](sys.modules[__name__])
+    except RegistryError as exc:
+        print(f'\n\nMCP-ControlPanel: {exc}', file=sys.stderr)
+        print('Check registry.json. For an obsolete registry, back it up and move it aside before restarting.', file=sys.stderr)
+        print('Existing MCP servers are unaffected. No registry data was changed.', file=sys.stderr)
+        raise SystemExit(1) from None
     except PanelAlreadyRunning as exc:
-        print(f'MCP-ControlPanel: {exc}', file=sys.stderr)
+        print(f'\n\nMCP-ControlPanel: {exc}', file=sys.stderr)
         print('Close the existing panel before opening a new one. MCP servers are unaffected.', file=sys.stderr)
         raise SystemExit(1) from None
     except (KeyboardInterrupt, EOFError):
