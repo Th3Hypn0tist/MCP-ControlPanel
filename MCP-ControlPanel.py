@@ -136,6 +136,9 @@ def main(screen,core):
 
     def form(fields, running, submit):
         values=[str(field[1]) for field in fields]
+        for i, (_, _, kind) in enumerate(fields):
+            if isinstance(kind, list) and values[i] not in kind:
+                values[i]=kind[0]
         index=0
         cursor=len(values[0])
         error=''
@@ -157,7 +160,7 @@ def main(screen,core):
                     screen.addnstr(y+1,0,values[i][start:],w-1,curses.A_REVERSE if i==index else 0)
                     if i==index: active=(y+1,cursor-start)
                 screen.addnstr(h-3,0,error,w-1)
-                screen.addnstr(h-2,0,'Tab/Up/Down: field  F4: browse  Esc: cancel',w-1)
+                screen.addnstr(h-2,0,'Tab: field  Left/Right: choice  F4: browse  Esc: cancel',w-1)
                 screen.addnstr(h-1,0,'F2: Save & Restart' if running else 'F2: Save',w-1)
                 screen.move(*active)
                 screen.refresh()
@@ -174,6 +177,11 @@ def main(screen,core):
                 if k in ('\t','\n','\r',curses.KEY_DOWN,curses.KEY_UP,curses.KEY_BTAB):
                     index=(index+(-1 if k in (curses.KEY_UP,curses.KEY_BTAB) else 1))%len(fields)
                     cursor=len(values[index])
+                elif isinstance(fields[index][2], list):
+                    choices=fields[index][2]
+                    if k in (curses.KEY_LEFT,curses.KEY_RIGHT,' '):
+                        values[index]=choices[(choices.index(value)+(-1 if k==curses.KEY_LEFT else 1))%len(choices)]
+                        cursor=len(values[index])
                 elif k==curses.KEY_F4 and fields[index][2]=='path':
                     values[index]=browse(value);cursor=len(values[index])
                 elif k==curses.KEY_LEFT: cursor=max(0,cursor-1)
@@ -196,7 +204,7 @@ def main(screen,core):
         for i,arg in enumerate(specs):
             fields.append((arg['name']+(' *' if arg.get('required') else ''),
                            old['args'][i] if old and i<len(old['args']) else '',
-                           arg.get('type','text')))
+                           arg['choices'] if arg.get('type')=='choice' else arg.get('type','text')))
         running=bool(old and core.owned_pid(old))
         def submit(values):
             name,port=values[0].strip(),int(values[1])

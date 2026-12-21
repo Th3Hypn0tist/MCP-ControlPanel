@@ -26,9 +26,9 @@ Install FS-MCP from Catalog, then use N twice in Sources.
 | Name | github-ro | development-rw |
 | Port | 9999 | 9998 |
 | workspace | /home/user/github-ro | /home/user/development |
-| config | /home/user/config/fs-ro.json | /home/user/config/fs-rw.json |
+| access | R | RW |
 
-Create the JSON configurations separately following the FS-MCP documentation. For backup repositories, use an operating-system read-only bind mount in addition to the FS-MCP read-only configuration. The panel does not modify filesystem permissions or provide a sandbox.
+Select R, W (create-only), or RW using Left/Right in the access field. No FS-MCP JSON configuration is needed. For backup repositories, use an operating-system read-only bind mount in addition to the FS-MCP read-only configuration. The panel does not modify filesystem permissions or provide a sandbox.
 
 For SymbolicMemoryMCP, the database path is its per-instance parameter. A new database filename can be typed directly.
 
@@ -51,7 +51,7 @@ A compatible repository includes an `mcp.json` manifest:
 }
 ```
 
-Arguments are positional, in manifest order. The panel appends the port last:
+Arguments are positional, in manifest order. A choice argument uses type choice and a choices array of allowed strings. The panel appends the port last:
 
 ```text
 python3 /absolute/source/server.py /absolute/data/database.sqlite 9999

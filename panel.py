@@ -335,6 +335,8 @@ def instance_arguments(specs, values, checkout):
     for spec, value in zip(specs, values):
         if spec.get('required') and not value.strip():
             raise ValueError(f"{spec['name']} is required")
+        if spec.get('type') == 'choice' and value not in spec.get('choices', []):
+            raise ValueError(f"Invalid choice for {spec['name']}")
         if spec.get('type') == 'path' and value:
             path = Path(value).expanduser().resolve()
             if path.is_relative_to(Path(checkout).resolve()):
