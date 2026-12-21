@@ -351,6 +351,10 @@ def manifest(root):
         raise ValueError("Invalid entrypoint")
     return m,entry
 
+class PanelAlreadyRunning(RuntimeError):
+    pass
+
+
 @contextmanager
 def single_panel():
     lock_file = base_dir() / '.panel.lock'
@@ -358,7 +362,7 @@ def single_panel():
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('Another control panel instance is already running')
+            raise PanelAlreadyRunning('Another control panel instance is already running.') from None
         yield
 
 
@@ -370,6 +374,10 @@ def main() -> None:
         with single_panel():
             import runpy
             runpy.run_path(str(base_dir() / 'MCP-ControlPanel.py'))['run'](sys.modules[__name__])
+    except PanelAlreadyRunning as exc:
+        print(f'MCP-ControlPanel: {exc}', file=sys.stderr)
+        print('Close the existing panel before opening a new one. MCP servers are unaffected.', file=sys.stderr)
+        raise SystemExit(1) from None
     except (KeyboardInterrupt, EOFError):
         print('\nExiting; MCP services remain running.')
 
