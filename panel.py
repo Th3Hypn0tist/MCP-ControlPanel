@@ -382,13 +382,13 @@ def main() -> None:
             import runpy
             runpy.run_path(str(base_dir() / 'MCP-ControlPanel.py'))['run'](sys.modules[__name__])
     except RegistryError as exc:
-        print(f'\n\nMCP-ControlPanel: {exc}', file=sys.stderr)
+        print(f'\nMCP-ControlPanel: {exc}', file=sys.stderr)
         print('Check registry.json. For an obsolete registry, back it up and move it aside before restarting.', file=sys.stderr)
-        print('Existing MCP servers are unaffected. No registry data was changed.', file=sys.stderr)
+        print('Existing MCP servers are unaffected. No registry data was changed.\n', file=sys.stderr)
         raise SystemExit(1) from None
     except PanelAlreadyRunning as exc:
-        print(f'\n\nMCP-ControlPanel: {exc}', file=sys.stderr)
-        print('Close the existing panel before opening a new one. MCP servers are unaffected.', file=sys.stderr)
+        print(f'\nMCP-ControlPanel: {exc}', file=sys.stderr)
+        print('Close the existing panel before opening a new one. MCP servers are unaffected.\n', file=sys.stderr)
         raise SystemExit(1) from None
     except (KeyboardInterrupt, EOFError):
         print('\nExiting; MCP services remain running.')
